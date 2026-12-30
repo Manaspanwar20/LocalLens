@@ -1,124 +1,110 @@
-# LocalLens - Secure cross-platform file access and sharing, searchable by what they contain
+# LocalLens
 
-> **Milestone 1**: Secure Device Discovery, Authenticated Pairing, and Encrypted Peer-to-Peer Sessions.
+**LocalLens connects your laptop and your phone over your home Wi-Fi so you can reach each other's files and find them by what's inside, with no cloud in between.**
+
+> **Status:** Milestone 1 is built and runs on desktop: device discovery, authenticated pairing, a pinned trust store, and encrypted peer-to-peer sessions. File browsing, transfer and content search are Milestone 2 and are not in the code yet. The Android target is a Tauri scaffold that builds but does not run yet.
 
 ---
 
-## 1. Project Structure & Dependency Choices
+## The problem
+
+Your files are split across two devices that are usually a metre apart. Getting at the other one's files means a cloud drive, an account, an upload, a wait, and a copy of your documents sitting on someone else's server. On a home network both devices are already on the same link. What's missing is a way to find the other device, prove it is the one you meant, and open a private channel to it without a server in the middle.
+
+LocalLens is that layer. It is a Rust core with a Tauri desktop app on top, so the same discovery, identity and session code can run on a laptop and on a phone.
+
+## What works today
+
+- **Discovery.** Each device advertises itself over mDNS/DNS-SD (`_localshare._tcp.local.`) and also broadcasts a UDP beacon on port 52481, then sweeps all 254 hosts on each local IPv4 interface, so a peer still shows up when the router blocks multicast. Discovery is a 10-second scan; found devices appear with name, addresses, port, pairing state and fingerprint.
+- **Identity.** A 32-byte seed is generated on first launch and never leaves the device in the clear. It yields an Ed25519 keypair and, through HKDF-SHA256, a separate X25519 key for Noise handshakes. The SHA-256 of the Ed25519 public key is the device fingerprint shown in the UI.
+- **Pairing.** One device starts pairing mode and shows a QR code (containing a 256-bit secret, addresses and port) plus a 6-digit fallback code. Both are single-use and expire after 120 seconds. The peer either scans the QR or types the code, and the two devices run a `Noise_XXpsk3` handshake with the secret or code mixed in as a pre-shared key.
+- **Short authentication string.** After the handshake both screens show the same 6-digit number and 4 emoji, derived from the handshake hash, so a man in the middle cannot produce a matching pair. Five failed attempts lock pairing for 60 seconds.
+- **Trusted devices.** Paired peers are pinned in a trust store and listed with their name, fingerprint, paired-at and last-seen time. They can be renamed or revoked. Revoking drops any live session immediately and sends a `RevokeTrust` message so the peer drops this device too.
+- **Encrypted sessions.** A paired peer connects over TCP with `Noise_XX`. The responder looks the peer's static key up in the trust store and drops the connection before any application data if it is not there; the initiator checks that the remote static key matches the one it pinned. The session carries encrypted application messages (`Ping`/`Pong`, `Hello`, `Disconnect`, `RevokeTrust`), and the UI can ping a peer and show round-trip latency.
+- **Pair requests.** A discovered device can ask to pair; the other side gets an Allow/Deny prompt with 60 seconds to answer, and accepting turns on pairing mode with a fresh secret.
+- **Desktop app.** A Tauri 2 window with four views (devices, pairing, trusted devices, settings), 13 IPC commands and two event streams from the Rust core.
+
+**Not built yet:** browsing or transferring files, and searching by content. That is the next milestone, not a claim on this one.
+
+## Architecture
 
 ```
-LocalFirstFileSharing/
-├── core/                        # Pure Rust headless core library
-│   ├── src/
-│   │   ├── error.rs             # Typed domain errors via thiserror
-│   │   ├── secure_store.rs      # OS secure store integration (Windows DPAPI)
-│   │   ├── identity.rs          # Ed25519 & X25519 identity key management
-│   │   ├── trust.rs             # Encrypted trust store (peer key pinning)
-│   │   ├── protocol.rs          # Wire framing and length-delimited envelopes
-│   │   ├── pairing.rs           # Noise_XXpsk3 handshake, SAS, rate limiting
-│   │   ├── session.rs           # Noise_XX mutual authentication, ping/pong
-│   │   ├── discovery.rs         # mDNS / DNS-SD responder and querier
-│   │   └── service.rs           # High-level orchestrator & TCP service
-│   ├── tests/
-│   │   └── integration_tests.rs # Complete integration and unit test suite
-│   └── Cargo.toml
-├── desktop/                     # Desktop app (Tauri 2 + React + TypeScript)
-│   ├── src-tauri/               # Tauri 2 Rust harness calling localshare-core
-│   │   ├── capabilities/        # Tauri 2 ACL permission policies
-│   │   ├── icons/               # Platform icons (ICO, ICNS, PNG)
-│   │   ├── src/
-│   │   │   ├── main.rs          # Windows executable entry point
-│   │   │   └── lib.rs           # Tauri IPC command registrations & event emitters
-│   │   └── Cargo.toml
-│   ├── src/                     # Utilitarian React/TypeScript UI
-│   │   ├── components/
-│   │   │   ├── Navbar.tsx       # System navigation header
-│   │   │   ├── HomeView.tsx     # Discovered devices & Connect scanner
-│   │   │   ├── PairView.tsx     # QR code, 6-digit code, SAS confirmation
-│   │   │   ├── TrustedView.tsx  # Pinned keys, rename, revoke
-│   │   │   └── SettingsView.tsx # Identity fingerprint & configuration
-│   │   ├── api.ts               # IPC invoke bindings
-│   │   ├── types.ts             # Domain models
-│   │   ├── index.css            # Clean, flat, system-font styling (light/dark)
-│   │   └── App.tsx              # Main state machine
-│   └── package.json
-├── mobile/                      # Android / React Native scaffold
-│   ├── android/                 # Native Kotlin Keystore & MulticastLock module
-│   └── package.json
-├── docs/
-│   └── protocol.md              # Detailed protocol specification & threat model
-├── Cargo.toml                   # Root Cargo workspace manifest
-└── README.md
+core/                    Rust library, no UI, no Tauri
+  identity.rs            Ed25519 identity + X25519 key derived via HKDF, fingerprint
+  secure_store.rs        Keys at rest (Windows DPAPI), atomic file writes
+  trust.rs               Pinned peer store, add / rename / revoke / last-seen
+  protocol.rs            8-byte frame header, message types, app message enum
+  pairing.rs             Noise_XXpsk3 pairing, PSK derivation, SAS, rate limiting
+  session.rs             Noise_XX sessions, trust check before data, ping
+  discovery.rs           mDNS/DNS-SD advertisement + UDP beacon and subnet sweep
+  service.rs             Orchestrator: TCP listener, connection dispatch, events
+  tests/                 Six integration tests, including two peers over live TCP
+
+desktop/                 Tauri 2 + React + TypeScript app
+  src-tauri/src/lib.rs   IPC commands, service startup, event forwarding to the UI
+  src/                   App shell, discovery, pairing (QR/code/SAS), trusted, settings
+  src-tauri/gen/android  Tauri mobile project (app id com.localshare.app)
+
+mobile/                  Earlier React Native scaffold and a Kotlin Keystore /
+                         MulticastLock module. Not part of the current build.
+docs/protocol.md         Wire format, handshake sequences, threat model
 ```
 
-### Dependency Choices with One-Line Reasons
-- **`snow` (0.9.6)**: The audited, standard pure-Rust implementation of the Noise Protocol Framework for both pairing PSK handshakes and mutual sessions.
-- **`ed25519-dalek` (2.2.0)**: High-performance Ed25519 digital signature algorithm used for persistent device identity fingerprints.
-- **`x25519-dalek` (2.0.1)**: Elliptic curve Diffie-Hellman implementation providing forward secrecy in Noise key exchanges.
-- **`mdns-sd` (0.13.11)**: Pure-Rust mDNS responder and querier with zero external system daemon dependencies (works without Bonjour or Avahi).
-- **`windows-sys` (0.59.0)**: Windows native DPAPI (`CryptProtectData`/`CryptUnprotectData`) API for OS-level encryption of keys at rest.
-- **`tokio` (1.54)**: Production asynchronous runtime for non-blocking TCP socket management, timers, and channels.
-- **`thiserror` (2.0)**: Idiomatic, typed domain errors without boilerplate.
-- **`serde` & `serde_json` (1.0)**: Type-safe serialization for secure payloads and configuration.
-- **`qrcode.react` (3.1)**: Lightweight SVG QR code renderer for the desktop pairing interface.
-- **`lucide-react`**: Clean, functional, non-decorative system icons.
+The crate and app ids still read `localshare` (`localshare-core`, `localshare-desktop`, `com.localshare.app`) from the project's first name; LocalLens is the product name.
 
----
+The desktop app is a thin shell: all protocol, crypto and state live in `core/`, and the UI reaches them through `#[tauri::command]` functions. `core/` has no Tauri dependency, which is what makes the same code compile for the mobile target.
 
-## 2. Threat Model
+## Security model, as implemented
 
-| Threat | Description | Mitigation |
-| :--- | :--- | :--- |
-| **Attacker on Same Wi-Fi** | Rogue device listening or injecting packets on an open Wi-Fi network | All payloads are authenticated and encrypted using ChaCha20-Poly1305 AEAD. Untrusted connections are dropped before any application data is exchanged. |
-| **Passive Sniffing** | Wi-Fi packet capture via Wireshark or monitor mode | Diffie-Hellman ephemeral keys provide forward secrecy; pairing secrets are never sent in plaintext over the wire; mDNS TXT records contain zero secrets beyond public key fingerprints. |
-| **Active MITM** | ARP poisoning or rogue access point altering packets | Handshake uses pre-shared secret in `Noise_XXpsk3`; post-handshake Short Authentication String (SAS, 6 digits + 4 emoji) is compared on both screens to detect tampering; paired sessions enforce strict public-key pinning. |
-| **Replay Attacks** | Replaying recorded handshake or data frames | Fresh ephemeral DH keys ($e$) are generated for every connection; AEAD nonces increment strictly per frame; duplicate or out-of-order packets fail decryption. |
-| **Brute-forcing Pairing Code** | Automated rapid attempts to guess the 6-digit numeric fallback code | Rate limiting locks pairing for 60 seconds after 5 failed attempts; the code automatically expires and self-destructs after 120 seconds ($p \le 0.001\%$). |
-| **Stolen Paired Device** | Physical device compromise or disk extraction | Identity seeds and trusted peer keys are encrypted at rest using OS secure credentials (Windows DPAPI); revoking the device on any peer permanently drops all sessions. |
+| Concern | What the code does |
+| :--- | :--- |
+| **Device identity** | Ed25519 signing key from a random 32-byte seed; X25519 static secret derived from the same seed with HKDF-SHA256 and a fixed info string. Fingerprint is `SHA-256(Ed25519 public key)` in hex. |
+| **Pairing** | `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s`. PSK = HKDF-SHA256 of the QR secret (salt `localshare-pairing-qr-v1`) or the 6-digit code (salt `localshare-pairing-code-v1`). Both expire after 120 s and are single-use: the session is marked consumed on success. |
+| **Man in the middle** | The pairing secret never crosses the wire. The SAS (6 digits + 4 emoji from bytes of the handshake hash) is shown on both devices for a human comparison. |
+| **Brute force** | A wrong PSK fails the handshake and increments a counter; five failures lock pairing for 60 s. Combined with the 120 s expiry that bounds guesses per window. |
+| **Trust / pinning** | Each trusted record pins the peer's Ed25519 public key, its Noise static key and its fingerprint. A session whose remote static key is not in the store is dropped before application data, with a security log line. |
+| **Revocation** | Removing a device deletes it from the store, aborts its live socket, and notifies the peer over an authenticated session so it removes this device too. |
+| **Keys at rest** | Windows: DPAPI (`CryptProtectData`) on `identity.enc` and `trust_store.enc`, written through a temp file and renamed. Other targets: `protect`/`unprotect` are a pass-through today, so those files sit unencrypted inside the app-private directory. Wrapping them with the Android Keystore is a known gap, noted in the code. |
+| **Framing** | Every frame is `LSHR` magic, version, message type, u16 payload length, capped at 65,535 bytes. Unknown frame types are dropped without a reply. |
+| **What it does not protect** | Discovery beacons advertise the device name, port and fingerprint to the whole local subnet; that is how discovery works. There is no defence against flooding the mDNS or TCP port. The identity is only as safe as the OS account that can read the DPAPI-protected file. |
 
----
+The full sequence diagrams and threat table are in [`docs/protocol.md`](docs/protocol.md).
 
-## 3. Instructions to Run and Test
+## Tech stack
 
-### Prerequisites
-- Rust 1.77+ (`rustc`, `cargo`)
-- Node.js 18+ and `npm`
+- **Rust**: `tokio` (async runtime, TCP), `snow` (Noise), `ed25519-dalek` / `x25519-dalek`, `sha2`, `hkdf`, `zeroize`, `mdns-sd`, `if-addrs`, `serde`, `thiserror`
+- **Tauri 2** desktop shell, with the barcode-scanner plugin wired for the mobile target
+- **React 19 + TypeScript + Vite** for the UI, `qrcode.react` for the pairing code, `lucide-react` for icons
+- **Windows DPAPI** via `windows-sys` for keys at rest
 
-### 1. Run Unit and Integration Tests
-To run the automated test suite (including trust store CRUD, secret expiry, rate limiting, and two in-process peers over live TCP):
-```powershell
+## Running it
+
+Prerequisites: Rust 1.77+, Node 18+, and the WebView2 runtime on Windows.
+
+```bash
+# tests: trust store, pairing handshake, wrong secret, rate limiting,
+# expiry, and two peers over a real TCP socket (6 tests)
 cargo test --manifest-path core/Cargo.toml
-```
-*Expected result:* 6 tests passed, including `test_in_process_network_peers_full_flow`.
 
-### 2. Build and Run the Desktop App (Development Mode)
-```powershell
+# desktop app in dev mode
 cd desktop
 npm install
 npm run tauri dev
-```
-This starts the Vite React frontend and launches the native Tauri 2 desktop window with the local-first Rust core active.
 
-### 3. Build the Desktop App (Production Bundle)
-```powershell
-cd desktop
-npm run build
-npx @tauri-apps/cli build
+# production bundle
+npm run tauri build
 ```
 
----
+To try pairing, run the app on two machines on the same Wi-Fi, click **Connect** on one to scan, then start pairing on the other and enter the code (or scan the QR). Windows will ask for firewall permission for private networks on first launch.
 
-## 4. Known Limitations & Roadmap for Milestone 2
+The React UI also runs in a plain browser (`npm run dev`), where it falls back to mock data so the screens can be worked on without a second device.
 
-### Known Limitations in Milestone 1
-- **Local Subnet Only**: mDNS operates via link-local multicast (`224.0.0.251:5353`), which by design does not cross WAN routers or isolated VLANs unless mDNS repeating is enabled on the network.
-- **Firewall Prompt**: On Windows first launch, Windows Firewall will prompt to allow incoming TCP/UDP connections for private networks.
+## Status and next
 
-### Foundations for Milestone 2 (File Browsing & Transfer)
-The architecture in Milestone 1 is deliberately structured to support Milestone 2 cleanly:
-1. **Multiplexed Framing**: The 8-byte binary framing in `protocol.rs` (`[MAGIC][VERSION][MSG_TYPE][LENGTH][PAYLOAD]`) is ready for new message types:
-   - `MSG_TYPE_FILE_CATALOG = 0x20`
-   - `MSG_TYPE_FILE_REQUEST = 0x21`
-   - `MSG_TYPE_FILE_CHUNK = 0x22`
-2. **Streaming Transfer**: `EncryptedSession` holds a `snow::TransportState` with ChaCha20-Poly1305, allowing chunked binary streams (e.g. 64KB AEAD blocks with SHA-256 integrity verification) to stream directly over the authenticated session.
-3. **Capability Authorization**: The `TrustedDevice` record can store folder access permissions (read-only, read-write) for granular file sharing between paired peers.
+**Milestone 1 (done):** discovery, pairing, trust, encrypted sessions, desktop UI, 6 tests.
+
+**Milestone 2 (next):**
+
+1. File catalog and transfer messages over the existing encrypted session, reusing the frame header's message-type byte so the envelope does not change.
+2. Per-folder read permissions stored on the trusted-device record.
+3. A local index of the shared folders, with search by what files contain rather than by filename.
+4. Android: a store backed by the Keystore instead of the pass-through, a multicast lock for discovery, and a runnable APK.
